@@ -11,6 +11,9 @@ import okhttp3.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -73,6 +76,70 @@ public class HifitiSignService implements ISignService {
     }
 
     /**
+     * 发送 GET 请求；hifiti.com 对首次访问（如 GitHub Actions 新 IP）会返回 403 并在响应头
+     * Set-Cookie 下发校验 Cookie，带上下发的 Cookie 重试一次即可通过。
+     */
+    private Response executeGet(String url, String cookie, String userAgent, String referer) throws Exception {
+        Request request = new Request.Builder()
+                .url(url)
+                .get()
+                .addHeader("Cookie", cookie)
+                .addHeader("User-Agent", userAgent)
+                .addHeader("Referer", referer)
+                .addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .addHeader("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .build();
+
+        Response response = client.newCall(request).execute();
+        if (response.code() == 403) {
+            List<String> setCookies = response.headers("Set-Cookie");
+            response.close();
+            if (!setCookies.isEmpty()) {
+                String retryCookie = mergeCookies(cookie, setCookies);
+                logger.debug("HiFiTi 首次请求返回 403，携带校验 Cookie 重试: {}", url);
+                Request retryRequest = request.newBuilder()
+                        .header("Cookie", retryCookie)
+                        .build();
+                response = client.newCall(retryRequest).execute();
+            } else {
+                throw new RuntimeException("HTTP 403，且响应未携带 Set-Cookie");
+            }
+        }
+        return response;
+    }
+
+    /**
+     * 合并原始 Cookie 与响应 Set-Cookie（同名覆盖）
+     */
+    private String mergeCookies(String originalCookie, List<String> setCookies) {
+        Map<String, String> cookies = new LinkedHashMap<>();
+        if (originalCookie != null) {
+            for (String part : originalCookie.split(";")) {
+                String trimmed = part.trim();
+                int idx = trimmed.indexOf('=');
+                if (idx > 0) {
+                    cookies.put(trimmed.substring(0, idx), trimmed.substring(idx + 1));
+                }
+            }
+        }
+        for (String setCookie : setCookies) {
+            String pair = setCookie.split(";", 2)[0].trim();
+            int idx = pair.indexOf('=');
+            if (idx > 0) {
+                cookies.put(pair.substring(0, idx), pair.substring(idx + 1));
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> entry : cookies.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return sb.toString();
+    }
+
+    /**
      * 获取用户信息
      *
      * @param cookie cookie
@@ -83,15 +150,8 @@ public class HifitiSignService implements ISignService {
         try {
             String userAgent = getRandomUserAgent();
 
-            Request request = new Request.Builder()
-                    .url(HifiniConstants.USER_INFO_URL)
-                    .get()
-                    .addHeader("Cookie", cookie)
-                    .addHeader("User-Agent", userAgent)
-                    .addHeader("Referer", HifiniConstants.BASE_URL + "/")
-                    .build();
-
-            try (Response response = client.newCall(request).execute()) {
+            try (Response response = executeGet(HifiniConstants.USER_INFO_URL, cookie, userAgent,
+                    HifiniConstants.BASE_URL + "/")) {
                 if (!response.isSuccessful()) {
                     throw new RuntimeException("获取用户信息失败，HTTP状态码: " + response.code());
                 }
@@ -117,15 +177,8 @@ public class HifitiSignService implements ISignService {
         try {
             String userAgent = getRandomUserAgent();
 
-            Request request = new Request.Builder()
-                    .url(HifiniConstants.SIGN_URL)
-                    .get()
-                    .addHeader("Cookie", cookie)
-                    .addHeader("User-Agent", userAgent)
-                    .addHeader("Referer", HifiniConstants.BASE_URL + "/")
-                    .build();
-
-            try (Response response = client.newCall(request).execute()) {
+            try (Response response = executeGet(HifiniConstants.SIGN_URL, cookie, userAgent,
+                    HifiniConstants.BASE_URL + "/")) {
                 if (!response.isSuccessful()) {
                     return null;
                 }
